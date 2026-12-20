@@ -5,7 +5,9 @@ so the Python and JavaScript street-cleaning logic are checked against the same 
 No test touches the network.
 """
 import argparse
+import contextlib
 import datetime as dt
+import io
 import json
 import sys
 import tempfile
@@ -92,6 +94,7 @@ class ParseScheduleTests(unittest.TestCase):
         ("NO PARKING (SANITATION BROOM SYMBOL) 7:30AM-8AM EXCEPT SUNDAY <->", ({0, 1, 2, 3, 4, 5}, 450, 480)),
         ("NO PARKING (SANITATION BROOM SYMBOL) TUESDAY FRIDAY 10A M-11:30AM --> (SUPERSEDES SP-847CA)", ({1, 4}, 600, 690)),
         ("NO PARKING (SANITATION BROOM SYMBOL) MOON & STARS (SYMBOLS) TUESDAY THURSDAY SATURDAY MIDNIGHT-3AM <->", ({1, 3, 5}, 0, 180)),
+        ("NIGHT REGULATION NO PARKING (SANITATION BROOM SYMBOL) MIDNIGHT TO-3AM MON WED FRI <->", ({0, 2, 4}, 0, 180)),
         ("NO PARKING (SANITATION BROOM SYMBOL) 11AM TO 12:30PM TUES & FRI <----> (SUPERSEDED BY PS-55B)", ({1, 4}, 660, 750)),
         ("NO PARKING (SANITATION BROOM SYMBOL) MONDAY TUESDAY THURSDAY FRIDAY 8:30AM-9AM <->", ({0, 1, 3, 4}, 510, 540)),
         ("NO PARKING (SANITATION BROOM SYMBOL) WEDNESDAY 11:30AM-1PM <->", ({2}, 690, 780)),
@@ -133,6 +136,22 @@ class NamesTests(unittest.TestCase):
 
 
 class GeoTests(unittest.TestCase):
+    def test_queens_corridor_follows_both_avenues(self):
+        for lat, lon, expected in [
+            (40.709179, -73.820574, "uphill"),   # Briarwood, north of the usual 400 m limit
+            (40.704231, -73.815125, "hillside"),
+            (40.701749, -73.806051, "jamaica"),
+            (40.709500, -73.803326, "uphill"),
+            (40.712646, -73.783817, "hillside"), # 179th St
+            (40.708077, -73.782356, "jamaica"),  # south end of 179th St
+            (40.712500, -73.803326, None),       # too far uphill
+            (40.700000, -73.803326, None),       # south of Jamaica
+            (40.705500, -73.825000, None), (40.713000, -73.781000, None),
+            (40.785000, -73.975000, None),
+        ]:
+            with self.subTest(lat=lat, lon=lon):
+                self.assertEqual(asp.queens_band(lat, lon), expected)
+
     def test_state_plane_to_latlon(self):
         lat, lon = asp.state_plane_to_latlon(996877, 222815)  # 3 Ave at E 85th-86th St
         self.assertAlmostEqual(lat, 40.7782, places=3)
@@ -226,6 +245,33 @@ class PipelineTests(unittest.TestCase):
     def snapshot_bytes(self):
         return asp.CLEANING_CSV.read_bytes(), asp.SNAPSHOT_JSON.read_bytes()
 
+    def test_queens_refresh_and_fallback_are_independent(self):
+        self.good_fetch(10)
+        manhattan = self.snapshot_bytes()
+        q = {**sign(0), "borough": "Queens", "on_street": "HILLSIDE AVENUE",
+             "from_street": "169 STREET", "to_street": "170 STREET",
+             "sign_x_coord": "1041750", "sign_y_coord": "198333"}
+        other = {**q, "on_street": "OUTSIDE", "sign_x_coord": "1045000"}
+        unreadable = {**q, "sign_description": "NO PARKING (SANITATION BROOM SYMBOL)"}
+        args = self.fetch_args(queens=True, min_schedules=1)
+        with mock.patch.object(asp, "fetch_rows", return_value=[q, other, unreadable]):
+            asp.fetch(args)
+        faces, n = asp.read_faces(queens=True)
+        self.assertEqual((len(faces), n, faces[0]["queens"], faces[0]["u"]), (1, 1, "hillside", 1))
+        self.assertEqual(self.snapshot_bytes(), manhattan)
+        for bad in ([], [sign(0)], [other]):
+            with mock.patch.object(asp, "fetch_rows", return_value=bad), self.assertRaises(SystemExit):
+                asp.fetch(args)
+            self.assertEqual(asp.read_faces(queens=True), (faces, n))
+        with mock.patch.object(asp, "QUEENS_MIN_SCHEDULES", 1):
+            site, count = asp.build_site_data()
+            self.assertEqual((count, site["stats"]["schedules"], site["queens"]["faces"]), (10, 11, 1))
+            self.assertEqual(len(site["places"]), 1)
+            self.assertEqual(len(asp.load_blocks(61, 185)[0]), 10)
+            (asp.DATA / "queens_snapshot.json").write_text('{"faces": 2, "schedules": 1}')
+            with self.assertRaises(asp.DataError):
+                asp.build_site_data()
+
     def test_fetch_writes_validated_snapshot_and_meta(self):
         self.good_fetch(40)
         rows = asp.CLEANING_CSV.read_text(encoding="utf-8").splitlines()
@@ -292,6 +338,34 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(r[-2] == "west" for r in csv_rows))
         self.assertEqual([r[-1] for r in csv_rows].count(1), 1)
 
+    def test_locations_radius_defaults_and_validates(self):
+        places = asp.load_locations()                      # the fixture file has no radius column
+        self.assertEqual([p["radius"] for p in places], [asp.NEAR_METERS])
+        loc = asp.LOCATIONS_CSV
+        loc.write_text("name,kind,type,address,lat,lon,radius\nA,k,site,addr,40.8101,-73.9538,\nB,k,site,addr,40.8101,-73.9538,1500\n",
+                       encoding="utf-8")
+        self.assertEqual([p["radius"] for p in asp.load_locations()], [asp.NEAR_METERS, 1500])
+        for bad in ("abc", "50", str(asp.MAX_NEAR_METERS + 1), "-800"):
+            loc.write_text(f"name,kind,type,address,lat,lon,radius\nA,k,site,addr,40.8101,-73.9538,{bad}\n", encoding="utf-8")
+            with self.assertRaises(asp.DataError, msg=bad):
+                asp.load_locations()
+        loc.write_text("name,kind,type,address,lat,lon\nA,k,site,addr,51.5,-0.1\n", encoding="utf-8")
+        with self.assertRaises(asp.DataError):
+            asp.load_locations()                           # London is not in New York City
+
+    def test_build_schedules_uses_each_locations_radius(self):
+        """A downtown face ~1.2 km from a location is kept only when that location's radius reaches it."""
+        lat, lon = asp.state_plane_to_latlon(990000, 225000)
+        far = {**sign(0), "on_street": "CHAMBERS STREET", "from_street": "WEST STREET", "to_street": "NORTH END AVENUE",
+               "sign_x_coord": "994000", "sign_y_coord": "225000"}      # 4,000 ft (~1,219 m) east, no street number
+        rows = [sign(i) for i in range(10)] + [far]
+        for radius, expected in ((800, 10), (1500, 11)):
+            asp.LOCATIONS_CSV.write_text(f"name,kind,type,address,lat,lon,radius\nZone,k,school,addr,{lat},{lon},{radius}\n",
+                                         encoding="utf-8")
+            csv_rows, meta = asp.build_schedules(rows, 61, 185, asp.load_locations())
+            self.assertEqual(meta["faces"], expected, radius)
+            self.assertEqual([r[-2] for r in csv_rows].count("near"), expected - 10, radius)
+
     def test_export_builds_site_data(self):
         self.good_fetch(40)
         asp.export(argparse.Namespace(min_schedules=5, force=False))
@@ -305,6 +379,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(out["max_wait"], asp.MAX_WAIT)
         self.assertEqual(out["stats"], {"schedules": 40, "faces": 40, "faces_without_coords": 0, "faces_unknown": 0})
         self.assertEqual(len(out["places"]), 1)
+        self.assertEqual(out["places"][0]["radius"], asp.NEAR_METERS)
         b = out["blocks"][0]
         self.assertEqual(set(b), {"n", "on", "from", "to", "side", "lat", "lon", "s"})
         self.assertEqual(b["s"], [[[0, 3], 540, 630]])
@@ -394,7 +469,6 @@ class PipelineTests(unittest.TestCase):
 
     def test_digest_runs_on_a_normal_weekday(self):
         self.good_fetch(40)
-        import contextlib, io
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             asp.digest(argparse.Namespace(date=dt.date(2026, 10, 15), arrive="7:30", leave="12:00",
@@ -415,7 +489,6 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             asp.digest(argparse.Namespace(**base, arrive="7:30", leave="12:00", top=5, out=None))
         self.assertIn("No block faces in range", str(cm.exception))
-        import contextlib, io
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             asp.find(argparse.Namespace(**base, arrive="7:30", leave=None, limit=5, near=None, radius=400))
@@ -449,6 +522,28 @@ class PipelineTests(unittest.TestCase):
 # ---------------------------------------------------------------- committed data sanity
 
 class CommittedDataTests(unittest.TestCase):
+    def test_queens_snapshot_has_both_avenues_uphill_and_all_stops(self):
+        faces, n = asp.read_faces(queens=True)
+        self.assertGreaterEqual(n, asp.QUEENS_MIN_SCHEDULES)
+        self.assertEqual({b["queens"] for b in faces}, {"hillside", "jamaica", "uphill"})
+        for name, band in [("Hillside Ave", "hillside"), ("Jamaica Ave", "jamaica")]:
+            self.assertEqual({b["queens"] for b in faces if b["on"] == name}, {band})
+        for stop in asp.QUEENS_STOPS:
+            blocks, _ = asp.load_blocks(0, 0, near=(stop["lat"], stop["lon"], 400), queens="all")
+            self.assertTrue(blocks, stop["name"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            asp.main(["find", "--near", "179", "--queens", "uphill", "--date", "2026-12-18"])
+        self.assertIn("179th St", output.getvalue())
+        self.assertNotIn("No block faces in range", output.getvalue())
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            asp.main(["digest", "--date", "2026-12-18"])
+        queens = output.getvalue().split("## Queens · ")[1]
+        for stop in asp.QUEENS_STOPS:
+            self.assertIn(f"| {stop['name']} |", queens)
+        self.assertIn("destination=40.", queens)
+
     def test_holiday_calendar_is_well_formed(self):
         years = asp.suspension_years()
         self.assertIn(2026, years)
@@ -462,10 +557,20 @@ class CommittedDataTests(unittest.TestCase):
                 rows = list(__import__("csv").DictReader(f))
             self.assertTrue(all(r["date"].startswith(f"{year}-") for r in rows), p.name)
 
-    def test_locations_are_in_upper_manhattan(self):
+    def test_locations_are_in_manhattan_with_sane_coverage(self):
         for p in asp.load_locations():
-            self.assertTrue(40.79 < p["lat"] < 40.87 and -73.97 < p["lon"] < -73.92, p["name"])
-            self.assertIn(p["type"], {"subway", "nonprofit", "development", "site"})
+            self.assertTrue(40.70 < p["lat"] < 40.87 and -74.03 < p["lon"] < -73.92, p["name"])
+            self.assertIn(p["type"], {"subway", "nonprofit", "development", "site", "school"})
+            self.assertTrue(100 <= p["radius"] <= asp.MAX_NEAR_METERS, p["name"])
+
+    def test_stuyvesant_zone_reaches_pier_40_and_the_battery(self):
+        """The downtown zone is a circle on Stuyvesant HS that must take in Pier 40 (north) and the Battery (south)."""
+        stuy = next(p for p in asp.load_locations() if "Stuyvesant" in p["name"])
+        here = (stuy["lat"], stuy["lon"])
+        pier_40, battery = (40.72944, -74.0128), (40.704967, -74.014613)   # NYC GeoSearch
+        self.assertLessEqual(asp.meters(here, pier_40), stuy["radius"])
+        self.assertLessEqual(asp.meters(here, battery), stuy["radius"])
+        self.assertEqual(stuy["type"], "school")
 
 
 if __name__ == "__main__":

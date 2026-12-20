@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Uptown Manhattan street-cleaning (Alternate Side Parking) finder, digest, and site-data builder.
+"""Manhattan and Queens street-cleaning (Alternate Side Parking) finder, digest, and site-data builder.
 
   python3 asp.py fetch                          # refresh data/street_cleaning.csv + data/snapshot.json (validated, atomic)
+  python3 asp.py fetch --queens                 # refresh the Briarwood–179th St corridor independently
+  python3 asp.py find --queens uphill           # north of Hillside Avenue
   python3 asp.py export                         # build site/data.json for the dashboard (validated, atomic)
   python3 asp.py digest [--date 2026-10-15]     # markdown digest for a morning (7:30-12:00 by default)
   python3 asp.py find --arrive 7:45 --leave 9   # blocks for a stay; an explicit stay is kept exactly as given
@@ -39,7 +41,8 @@ REQUIRED_FIELDS = ("on_street", "from_street", "to_street", "side_of_street", "s
 MIN_SCHEDULES = 1500   # a snapshot with fewer schedules than this is rejected outright
 MIN_RATIO = 0.85       # a new snapshot must keep at least this share of the previous one (unless --force)
 STALE_DAYS = 7         # warn when the sign data is older than this
-NEAR_METERS = 800      # keep any block face this close to one of our locations
+NEAR_METERS = 800      # default coverage around a location (data/locations.csv `radius` overrides it)
+MAX_NEAR_METERS = 3000 # largest per-location coverage radius accepted
 WALK_METERS = 400      # "nearby" in the digest: about a 6-minute walk
 MAX_WAIT = 45          # wait & take: longest worthwhile wait for a cleaning window's halfway mark
 HORIZON_DAYS = 14      # how far ahead next_cleaning looks
@@ -53,6 +56,28 @@ MIN_STREET, MAX_STREET, FOCUS_MAX = 61, 185, 110
 DEFAULT_ARRIVE, DEFAULT_LEAVE = "7:30", "12:00"
 AREAS = [(61, 72, "Lincoln Sq (61–72)"), (73, 86, "UWS core (73–86)"),
          (87, 96, "UWS north (87–96)"), (97, 110, "Manhattan Valley (97–110)")]
+
+# MTA Subway Stations (39hk-dx4f), west to east. Briarwood is on Queens Blvd,
+# several blocks north of Hillside. Keep these independent of numbered place links.
+QUEENS_STOPS = [
+    {"id": "briarwood", "name": "Briarwood", "lat": 40.709179, "lon": -73.820574},
+    {"id": "sutphin", "name": "Sutphin Blvd", "lat": 40.705460, "lon": -73.810708},
+    {"id": "parsons", "name": "Parsons Blvd", "lat": 40.707564, "lon": -73.803326},
+    {"id": "169", "name": "169th St", "lat": 40.710470, "lon": -73.793604},
+    {"id": "179", "name": "179th St", "lat": 40.712646, "lon": -73.783817},
+]
+# Longitude, Hillside latitude, Jamaica latitude. Approximate centerlines from
+# DOT sign coordinates, including both curbs at 179th and the Briarwood approach.
+QUEENS_LINES = [
+    (-73.82300, 40.70365, 40.70175), (-73.81600, 40.70405, 40.70250),
+    (-73.81071, 40.70546, 40.70210), (-73.80700, 40.70650, 40.70175),
+    (-73.80333, 40.70756, 40.70240), (-73.79960, 40.70860, 40.70355),
+    (-73.79360, 40.71047, 40.70600), (-73.78940, 40.71200, 40.70735),
+    (-73.78650, 40.71217, 40.70790), (-73.78230, 40.71295, 40.70805),
+]
+QUEENS_BANDS = {"all": "Briarwood to 179th St", "hillside": "Hillside Ave",
+                "jamaica": "Jamaica Ave", "uphill": "Uphill north of Hillside"}
+QUEENS_MIN_SCHEDULES = 400
 
 DAY_NAMES = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
 DAY_ALIASES = {
@@ -204,6 +229,7 @@ def parse_schedule(desc):
     text = re.sub(r"\(SUPERSEDES[^)]*\)", "", text)
     text = re.sub(r"(\d)([AP])\s+M\b", r"\1\2M", text)
     text = text.replace("MIDNIGHT", "12AM").replace("NOON", "12PM")
+    text = text.replace(" TO-", " TO ")  # DOT also writes "MIDNIGHT TO-3AM"
 
     t = TIME_RE.search(text)
     if not t:
@@ -240,6 +266,25 @@ def meters(a, b):
 def walk_min(m):
     """Rough walking minutes, inflating straight-line distance for the street grid."""
     return max(1, round(m * 1.25 / 80))
+
+
+def queens_band(lat, lon):
+    """Classify a block center, including side streets and the hill up to Briarwood."""
+    for (x0, h0, j0), (x1, h1, j1) in zip(QUEENS_LINES, QUEENS_LINES[1:]):
+        if x0 <= lon <= x1:
+            t = (lon - x0) / (x1 - x0)
+            hillside, jamaica = h0 + t * (h1 - h0), j0 + t * (j1 - j0)
+            north = (lat - hillside) * 111_200
+            if (lat - jamaica) * 111_200 < -150:
+                return None
+            if north > 400:
+                station = QUEENS_STOPS[0]
+                if meters((lat, lon), (station["lat"], station["lon"])) > 400:
+                    return None
+            if north > 35:  # leave room for both curbs of Hillside itself
+                return "uphill"
+            return "hillside" if lat >= (hillside + jamaica) / 2 else "jamaica"
+    return None
 
 
 def valid_latlon(lat, lon):
@@ -294,8 +339,26 @@ def write_atomic(path, text):
 
 
 def load_locations():
+    """data/locations.csv rows with float lat/lon and an int `radius` (meters of coverage around the place).
+
+    `radius` is optional per row (blank = NEAR_METERS); a non-integer or out-of-range value is a DataError
+    so a typo can't silently shrink or blow up the fetch.
+    """
+    out = []
     with LOCATIONS_CSV.open(encoding="utf-8") as f:
-        return [{**r, "lat": float(r["lat"]), "lon": float(r["lon"])} for r in csv.DictReader(f)]
+        for r in csv.DictReader(f):
+            raw = (r.get("radius") or "").strip()
+            try:
+                radius = int(raw) if raw else NEAR_METERS
+                lat, lon = float(r["lat"]), float(r["lon"])
+            except (KeyError, TypeError, ValueError):
+                raise DataError(f"{rel(LOCATIONS_CSV)}: bad lat/lon/radius for {r.get('name')!r}")
+            if not valid_latlon(lat, lon):
+                raise DataError(f"{rel(LOCATIONS_CSV)}: {r.get('name')!r} is not inside New York City")
+            if not 100 <= radius <= MAX_NEAR_METERS:
+                raise DataError(f"{rel(LOCATIONS_CSV)}: radius for {r.get('name')!r} must be 100-{MAX_NEAR_METERS} m")
+            out.append({**r, "lat": lat, "lon": lon, "radius": radius})
+    return out
 
 
 def read_calendars():
@@ -338,11 +401,10 @@ def year_covered(years, date):
     return date.year in years
 
 
-def load_snapshot_meta():
-    if not SNAPSHOT_JSON.exists():
-        return None
+def load_snapshot_meta(*, queens=False):
+    path = DATA / "queens_snapshot.json" if queens else SNAPSHOT_JSON
     try:
-        return json.loads(SNAPSHOT_JSON.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
@@ -362,9 +424,12 @@ def data_age_days(meta, now):
 
 # ---------------------------------------------------------------- fetch
 
-def fetch_rows(api=API, page=API_PAGE):
-    where = ("borough='Manhattan' AND record_type='Current' "
-             "AND upper(sign_description) like '%SANITATION BROOM%'")
+def fetch_rows(api=API, page=API_PAGE, *, queens=False):
+    # Limit Queens at the source in EPSG:2263 feet, with a margin for signs on
+    # opposite ends of a block. Apply the tighter street boundaries after grouping.
+    area = ("borough='Queens' AND sign_x_coord between 1033000 and 1045000 "
+            "AND sign_y_coord between 194000 and 200900" if queens else "borough='Manhattan'")
+    where = area + " AND record_type='Current' AND upper(sign_description) like '%SANITATION BROOM%'"
     rows, offset = [], 0
     while True:
         q = urllib.parse.urlencode({"$where": where, "$limit": page, "$offset": offset,
@@ -395,11 +460,13 @@ CSV_HEADER = ["street_no", "on_street", "from_street", "to_street", "side",
               "days", "start", "end", "sign_count", "order_numbers", "lat", "lon", "scope", "unknown"]
 
 
-def build_schedules(rows, min_street, max_street, places):
+def build_schedules(rows, min_street, max_street, places, *, queens=False):
     """Group sign rows into one schedule per (block face, days, start, end).
 
     Returns (csv_rows, meta). Kept faces are West Side blocks in [min_street, max_street] (scope=west)
-    plus anything within NEAR_METERS of one of our locations (scope=near).
+    plus anything within a location's coverage radius (scope=near; `radius` in data/locations.csv,
+    NEAR_METERS by default, larger for a whole zone such as Battery Park City around Stuyvesant HS).
+    A Queens refresh uses only the corridor boundaries, independent of Manhattan's street ranges.
     """
     groups, skipped = defaultdict(lambda: {"signs": 0, "orders": set()}), 0
     coords = defaultdict(list)  # block face -> [(x, y), ...] for a map pin
@@ -407,7 +474,7 @@ def build_schedules(rows, min_street, max_street, places):
     unknown = defaultdict(set)  # block face -> order numbers of sanitation signs we could not read
     for r in rows:
         on, frm, to = norm(r.get("on_street")), norm(r.get("from_street")), norm(r.get("to_street"))
-        num, town = locate(on, frm, to)
+        num, town = (None, None) if queens else locate(on, frm, to)
         face = (num or 0, on, frm, to, r.get("side_of_street", ""))
         in_west[face] = town == "WEST" and min_street <= (num or 0) <= max_street
         try:
@@ -434,10 +501,12 @@ def build_schedules(rows, min_street, max_street, places):
             latlon[face] = (lat, lon)
 
     def scope(face):
+        ll = latlon.get(face)
+        if queens:
+            return "queens" if ll and queens_band(*ll) else None
         if in_west[face]:
             return "west"
-        ll = latlon.get(face)
-        if ll and any(meters(ll, (p["lat"], p["lon"])) <= NEAR_METERS for p in places):
+        if ll and any(meters(ll, (p["lat"], p["lon"])) <= p.get("radius", NEAR_METERS) for p in places):
             return "near"
         return None
 
@@ -479,30 +548,36 @@ def check_counts(n, previous, min_schedules=MIN_SCHEDULES, min_ratio=MIN_RATIO, 
                         "re-run with --force to accept it")
 
 
-def write_snapshot(csv_rows, meta, now=None):
+def write_snapshot(csv_rows, meta, now=None, *, queens=False):
     buf = io.StringIO()
-    w = csv.writer(buf)
+    w = csv.writer(buf, lineterminator="\n" if queens else "\r\n")
     w.writerow(CSV_HEADER)
     w.writerows(csv_rows)
-    write_atomic(CLEANING_CSV, buf.getvalue())
+    write_atomic(DATA / "queens.csv" if queens else CLEANING_CSV, buf.getvalue())
     info = {"schema": SCHEMA, "source": "NYC Open Data nfid-uabd", "api": API,
             "source_fetched_at": (now or dt.datetime.now(NYC)).isoformat(timespec="minutes"), **meta}
-    write_atomic(SNAPSHOT_JSON, json.dumps(info, indent=2) + "\n")
+    write_atomic(DATA / "queens_snapshot.json" if queens else SNAPSHOT_JSON, json.dumps(info, indent=2) + "\n")
     return info
 
 
 def fetch(args):
+    queens = getattr(args, "queens", False)
+    floor = args.min_schedules if args.min_schedules is not None else (QUEENS_MIN_SCHEDULES if queens else MIN_SCHEDULES)
     try:
-        rows = fetch_rows()
+        rows = fetch_rows(queens=queens)
         validate_api_rows(rows)
-        csv_rows, meta = build_schedules(rows, args.min_street, args.max_street, load_locations())
-        prev = load_snapshot_meta()
+        if queens and any(r.get("borough") != "Queens" for r in rows):
+            raise DataError("unexpected borough in Queens sign data")
+        csv_rows, meta = build_schedules(rows, args.min_street, args.max_street,
+                                        [] if queens else load_locations(), queens=queens)
+        prev = load_snapshot_meta(queens=queens)
         check_counts(meta["schedules"], prev.get("schedules") if prev else None,
-                     args.min_schedules, MIN_RATIO, args.force)
+                     floor, MIN_RATIO, args.force)
     except (DataError, OSError, ValueError) as e:
         sys.exit(f"fetch failed; the committed snapshot was left unchanged: {e}")
-    info = write_snapshot(csv_rows, meta)
-    print(f"Wrote {info['schedules']} schedules for {info['faces']} block faces to {rel(CLEANING_CSV)} "
+    info = write_snapshot(csv_rows, meta, queens=queens)
+    target = DATA / "queens.csv" if queens else CLEANING_CSV
+    print(f"Wrote {info['schedules']} schedules for {info['faces']} block faces to {rel(target)} "
           f"({info['skipped_signs']} unparseable signs skipped, {info['faces_without_coords']} faces without coordinates)")
 
 
@@ -517,12 +592,13 @@ def csv_latlon(r):
     return (lat, lon) if valid_latlon(lat, lon) else (None, None)
 
 
-def read_faces():
+def read_faces(*, queens=False):
     """site/data.json block entries from the snapshot. Returns (faces list, schedule count)."""
-    if not CLEANING_CSV.exists():
-        raise DataError(f"{rel(CLEANING_CSV)} is missing; run: python3 asp.py fetch")
+    path = DATA / "queens.csv" if queens else CLEANING_CSV
+    if not path.exists():
+        raise DataError(f"{rel(path)} is missing; run: python3 asp.py fetch" + (" --queens" if queens else ""))
     faces, n = {}, 0
-    with CLEANING_CSV.open(encoding="utf-8") as f:
+    with path.open(encoding="utf-8") as f:
         reader = csv.DictReader(f)
         if reader.fieldnames != CSV_HEADER:
             raise DataError("snapshot CSV has an unexpected header")
@@ -532,7 +608,12 @@ def read_faces():
             face = faces.setdefault(key, {
                 "n": key[0] or None, "on": pretty(key[1]), "from": pretty(key[2]), "to": pretty(key[3]),
                 "side": key[4], "lat": lat, "lon": lon, "s": []})
-            if r["scope"] == "near":
+            if queens:
+                band = queens_band(lat, lon) if lat is not None else None
+                if r["scope"] != "queens" or not band:
+                    raise DataError(f"unexpected Queens block outside the corridor: {key[1]}")
+                face["queens"] = band
+            elif r["scope"] == "near":
                 face["near"] = 1  # only shown in location views, not the West Side area views
             if r["unknown"] == "1":
                 face["u"] = 1     # an ASP sign on this face could not be read: never report it as 'no ASP'
@@ -555,18 +636,28 @@ def read_faces():
 def build_site_data(now=None):
     faces, n = read_faces()
     meta = load_snapshot_meta() or {}
+    q_meta = load_snapshot_meta(queens=True)
+    q_faces, q_n = [], 0
+    if q_meta is not None or (DATA / "queens.csv").exists():
+        q_faces, q_n = read_faces(queens=True)
+        if not q_meta or q_meta.get("schedules") != q_n or q_meta.get("faces") != len(q_faces):
+            raise DataError("Queens data and snapshot counts disagree; run: python3 asp.py fetch --queens")
+        check_counts(q_n, None, QUEENS_MIN_SCHEDULES)
+        faces.extend(q_faces)
     now = now or dt.datetime.now(NYC)
     return {
         "schema": SCHEMA,
         "built_at": now.isoformat(timespec="minutes"),
         "source": meta.get("source", "NYC Open Data nfid-uabd"),
         "source_fetched_at": meta.get("source_fetched_at"),
+        "queens": {"stops": QUEENS_STOPS, "faces": len(q_faces),
+                   "source_fetched_at": (q_meta or {}).get("source_fetched_at")},
         "stale_days": STALE_DAYS,
         "max_wait": MAX_WAIT,
         "holiday_years": suspension_years(),
         "holidays": load_suspensions(),
-        "places": [{k: p[k] for k in ("name", "kind", "type", "address", "lat", "lon")} for p in load_locations()],
-        "stats": {"schedules": n, "faces": len(faces),
+        "places": [{k: p[k] for k in ("name", "kind", "type", "address", "lat", "lon", "radius")} for p in load_locations()],
+        "stats": {"schedules": n + q_n, "faces": len(faces),
                   "faces_without_coords": sum(1 for b in faces if b["lat"] is None),
                   "faces_unknown": sum(1 for b in faces if b.get("u"))},
         "blocks": faces,
@@ -583,33 +674,39 @@ def export(args):
         write_atomic(SITE_DATA, json.dumps(out, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
     except (DataError, OSError, ValueError) as e:
         sys.exit(f"export failed: {e}")
-    print(f"Wrote {out['stats']['faces']} block faces ({n} schedules) to {rel(SITE_DATA)}; "
-          f"holiday calendar years: {out['holiday_years']}; sign data as of {out['source_fetched_at'] or 'unknown'}")
+    print(f"Wrote {out['stats']['faces']} block faces ({out['stats']['schedules']} schedules) to {rel(SITE_DATA)}; "
+          f"holiday calendar years: {out['holiday_years']}; Manhattan as of {out['source_fetched_at'] or 'unknown'}; "
+          f"Queens as of {out['queens']['source_fetched_at'] or 'unknown'}")
 
 
 # ---------------------------------------------------------------- analysis
 
-def load_blocks(min_street, max_street, near=None):
+def load_blocks(min_street, max_street, near=None, *, queens=None):
     """{(street_no, on, from, to, side): [(days, start, end), ...]}
 
     Default: West Side blocks in [min_street, max_street].
-    near=(lat, lon, radius_m): every block face (any scope) within the radius instead.
+    queens: all, hillside, jamaica or uphill. near=(lat, lon, radius_m) restricts either borough.
     Returns (blocks, unknown): `unknown` is the set of keys with an unreadable ASP sign.
     """
-    if not CLEANING_CSV.exists():
-        raise DataError("No data yet - run: python3 asp.py fetch")
+    path = DATA / "queens.csv" if queens else CLEANING_CSV
+    if not path.exists():
+        raise DataError("No data yet - run: python3 asp.py fetch" + (" --queens" if queens else ""))
     blocks, unknown = {}, set()
-    with CLEANING_CSV.open(encoding="utf-8") as f:
+    with path.open(encoding="utf-8") as f:
         reader = csv.DictReader(f)
         if reader.fieldnames != CSV_HEADER:
             raise DataError("snapshot CSV has an unexpected header; run: python3 asp.py fetch")
         for r in reader:
             num = int(r["street_no"] or 0)
             lat, lon = csv_latlon(r)
+            if queens:
+                band = queens_band(lat, lon) if lat is not None else None
+                if r["scope"] != "queens" or not band or queens not in ("all", band):
+                    continue
             if near:
                 if lat is None or meters((lat, lon), near[:2]) > near[2]:
                     continue
-            elif r["scope"] != "west" or not (min_street <= num <= max_street):
+            elif not queens and (r["scope"] != "west" or not min_street <= num <= max_street):
                 continue
             key = (num, r["on_street"], r["from_street"], r["to_street"], r["side"])
             blocks.setdefault(key, [])
@@ -621,9 +718,10 @@ def load_blocks(min_street, max_street, near=None):
     return blocks, unknown
 
 
-def load_coords():
+def load_coords(*, queens=False):
     out = {}
-    with CLEANING_CSV.open(encoding="utf-8") as f:
+    path = DATA / "queens.csv" if queens else CLEANING_CSV
+    with path.open(encoding="utf-8") as f:
         for r in csv.DictReader(f):
             lat, lon = csv_latlon(r)
             if lat is not None:
@@ -731,16 +829,16 @@ def resolve_window(arrive_arg, leave_arg, now_min):
     return arrive, leave
 
 
-def coverage_warnings(date, now, holidays_years=None):
+def coverage_warnings(date, now, holidays_years=None, *, queens=False):
     """Lines to show when the app cannot vouch for the date: holiday calendar missing, sign data stale."""
     years = suspension_years() if holidays_years is None else holidays_years
     out = []
     if not year_covered(years, date):
         out.append(f"Holiday calendar for {date.year} is not on file, so suspensions are unknown; "
                    f"ASP is assumed in effect. Add data/asp_suspensions_{date.year}.csv from NYC DOT.")
-    age = data_age_days(load_snapshot_meta(), now)
+    age = data_age_days(load_snapshot_meta(queens=queens), now)
     if age is None:
-        out.append("Sign data age is unknown (no data/snapshot.json).")
+        out.append("Sign data age is unknown (missing snapshot timestamp).")
     elif age > STALE_DAYS:
         out.append(f"Sign data is {age} days old; the daily refresh may be failing.")
     return out
@@ -764,7 +862,7 @@ def digest(args):
     window = f"{fmt_time(arrive)}–{fmt_time(leave)}"
     suspended = date.isoformat() in holidays
 
-    out = [f"# 🚗 Uptown parking · {date:%a %b} {date.day}", ""]
+    out = [f"# 🚗 NYC street parking · {date:%a %b} {date.day}", "", "## Upper West Side", ""]
     if suspended:
         out.append(f"**ASP today: SUSPENDED ({holidays[date.isoformat()]})** — "
                    "street cleaning rules don't apply. Meters and other signs may still apply.")
@@ -831,6 +929,35 @@ def digest(args):
             out.append(f"| **{p['name']}** <sub>{p['kind']}</sub> | {len(near['clear'])} | {len(near['wait'])} | "
                        f"{len(near['opens'])} | {nearest} |")
 
+    if (DATA / "queens.csv").exists():
+        stamp = (load_snapshot_meta(queens=True) or {}).get("source_fetched_at") or "unknown"
+        out += ["", "## Queens · Briarwood to 179th St", "",
+                f"Hillside Ave, Jamaica Ave and uphill · within {WALK_METERS} m of each station · {window}",
+                f"Sign data as of {stamp}."]
+        if suspended:
+            out.append(f"**ASP suspended ({holidays[date.isoformat()]}).**")
+        for warning in coverage_warnings(date, now, queens=True):
+            out.append(f"> ⚠️ {warning}")
+        out += ["", "| Station | No ASP | Wait & take | ASP ends later | Closest no-ASP block |",
+                "|---|---|---|---|---|"]
+        coords = load_coords(queens=True)
+        for stop in QUEENS_STOPS:
+            here = (stop["lat"], stop["lon"])
+            nearby, unreadable = load_blocks(0, 0, near=(*here, WALK_METERS), queens="all")
+            if not nearby:
+                out.append(f"| {stop['name']} | — | — | — | No blocks in range |")
+                continue
+            results = classify(nearby, date, arrive, leave, holidays, unreadable)
+            best = min(results["clear"], key=lambda row: meters(coords[row[0]], here), default=None)
+            nearest = "none within range"
+            if best:
+                key = best[0]
+                lat, lon = coords[key]
+                url = f"https://www.google.com/maps/dir/?api=1&destination={lat},{lon}"
+                nearest = f"[{block_label(*key[1:4])} · {key[4]}]({url}) · ~{walk_min(meters(coords[key], here))} min"
+            out.append(f"| {stop['name']} | {len(results['clear'])} | {len(results['wait'])} | "
+                       f"{len(results['opens'])} | {nearest} |")
+
     tomorrow = date + dt.timedelta(days=1)
     t = classify(blocks, tomorrow, arrive, leave, holidays, unknown)
     if tomorrow.isoformat() in holidays:
@@ -843,11 +970,11 @@ def digest(args):
     nxt = (f"{dt.date.fromisoformat(upcoming[0][0]):%a %b %-d} ({upcoming[0][1]})"
            if upcoming else "none on file — add next year's calendar to data/")
     meta = load_snapshot_meta() or {}
-    out += ["", "## 📅 Coming up", "",
+    out += ["", "## 📅 Coming up · Upper West Side", "",
             f"- **Tomorrow ({tomorrow:%a}):** {t_line}",
             f"- **Next holiday suspension:** {nxt}",
             f"- **Snow/emergency suspensions:** not predictable — check [NYC DOT]({DOT_ASP_URL}) or 311", "",
-            f"<sub>Sign data as of {meta.get('source_fetched_at') or 'unknown'} · generated {now:%a %b %-d %-I:%M %p} ET · "
+            f"<sub>Manhattan sign data as of {meta.get('source_fetched_at') or 'unknown'} · generated {now:%a %b %-d %-I:%M %p} ET · "
             f"source: NYC Open Data parking signs</sub>"]
 
     text = "\n".join(out) + "\n"
@@ -868,25 +995,36 @@ def find(args):
     except (ValueError, argparse.ArgumentTypeError) as e:
         sys.exit(str(e))
     holidays = load_suspensions()
-    where, here = f"W {args.min_street}-{args.max_street} St", None
+    queens = getattr(args, "queens", None)
+    where = QUEENS_BANDS[queens] + ", Queens" if queens else f"W {args.min_street}-{args.max_street} St"
+    near, here = None, None
     if args.near:
         if re.fullmatch(r"\s*-?\d+\.\d+\s*,\s*-?\d+\.\d+\s*", args.near):
             here = tuple(float(v) for v in args.near.split(","))
+            if 40.68 < here[0] < 40.74 and -73.85 < here[1] < -73.76:
+                queens = queens or "all"
             label = f"{here[0]:.5f},{here[1]:.5f}"
         else:
-            q = args.near.lower()
+            q = args.near.lower().strip()
+            stops = [s for s in QUEENS_STOPS if q == s["id"] or q in s["name"].lower()]
             matches = [p for p in load_locations() if q in f"{p['name']} {p['kind']} {p['address']}".lower()]
+            if stops and (not matches or queens or q == stops[0]["id"]):
+                matches = stops
+                queens = queens or "all"
+            elif queens:
+                sys.exit(f"No Queens station matches {args.near!r}. Choose Briarwood, Sutphin, Parsons, 169 or 179.")
             if not matches:
                 sys.exit(f"No location matches {args.near!r}. See data/locations.csv, or pass lat,lon.")
             here, label = (matches[0]["lat"], matches[0]["lon"]), matches[0]["name"]
         if args.radius <= 0:
             sys.exit("--radius must be a positive number of meters")
-        blocks, unknown = load_blocks(0, 0, near=(*here, args.radius))
+        near = (*here, args.radius)
         where = f"within {args.radius} m of {label}"
-    else:
-        blocks, unknown = load_blocks(args.min_street, args.max_street)
+        if queens:
+            where += f" · {QUEENS_BANDS[queens]}, Queens"
+    blocks, unknown = load_blocks(args.min_street, args.max_street, near=near, queens=queens)
     print(f"{date:%A %b %d, %Y}  |  park {fmt_time(arrive)}-{fmt_time(leave)}  |  {where}")
-    for line in coverage_warnings(date, now):
+    for line in coverage_warnings(date, now, queens=bool(queens)):
         print(f"WARNING: {line}")
     if date.isoformat() in holidays:
         print(f"ASP SUSPENDED today ({holidays[date.isoformat()]}) - street cleaning rules don't apply.")
@@ -897,19 +1035,22 @@ def find(args):
 
     by = classify(blocks, date, arrive, leave, holidays, unknown)
     clear, wait, opens, blocked, unk = by["clear"], by["wait"], by["opens"], by["blocked"], by["unknown"]
-    coords = load_coords()
+    coords = load_coords(queens=bool(queens))
     dist = lambda key: meters(coords[key], here) if here and key in coords else float("inf")
     if here:
         clear.sort(key=lambda x: dist(x[0]))
         wait.sort(key=lambda x: x[2]["wait"] + walk_min(dist(x[0])))  # wait + walk, shortest first
-    first_col = lambda key: f"{walk_min(dist(key))}m" if here else key[0]
+    elif queens:
+        clear.sort(key=lambda x: coords[x[0]][1])  # west to east
+    first_col = lambda key: f"{walk_min(dist(key))}m" if here else ("" if queens else key[0])
+    column = "Walk" if here else ("" if queens else "St")
     print(f"{len(wait)} wait & take, {len(clear)} no ASP, {len(opens)} ASP ends later, "
           f"{len(blocked)} ASP during your stay" + (f", {len(unk)} with an unreadable ASP sign (avoid)" if unk else "") + ".\n")
 
     if wait:
         print("WAIT & TAKE - suggested arrival is the halfway mark of the cleaning window, when cars start moving back in.")
         print(f"  {LEGAL_NOTE}")
-        print(f"{'Walk' if here else 'St':>4}  {'Block':<52} {'Side':<4} {'Arrive by':<10} {'Wait':<6} {'ASP ends':<9} Next ASP")
+        print(f"{column:>4}  {'Block':<52} {'Side':<4} {'Arrive by':<10} {'Wait':<6} {'ASP ends':<9} Next ASP")
         for key, scheds, st in wait[:args.limit]:
             num, on, frm, to, side = key
             print(f"{first_col(key):>4}  {block_label(on, frm, to)[:52]:<52} {side:<4} {fmt_time(st['at']):<10} "
@@ -917,7 +1058,7 @@ def find(args):
         print()
 
     print("NO ASP for your whole stay")
-    print(f"{'Walk' if here else 'St':>4}  {'Block':<52} {'Side':<4} {'Next ASP':<18} Note")
+    print(f"{column:>4}  {'Block':<52} {'Side':<4} {'Next ASP':<18} Note")
     for key, scheds, st in clear[:args.limit]:
         num, on, frm, to, side = key
         print(f"{first_col(key):>4}  {block_label(on, frm, to)[:52]:<52} {side:<4} "
@@ -936,7 +1077,8 @@ def main(argv=None):
     f = sub.add_parser("fetch", help="download, validate, and atomically replace data/street_cleaning.csv")
     f.add_argument("--min-street", type=int, default=MIN_STREET)
     f.add_argument("--max-street", type=int, default=MAX_STREET)
-    f.add_argument("--min-schedules", type=int, default=MIN_SCHEDULES, help=f"reject smaller snapshots (default {MIN_SCHEDULES})")
+    f.add_argument("--queens", action="store_true", help="refresh only the Briarwood–179th St snapshot")
+    f.add_argument("--min-schedules", type=int, help=f"minimum schedules (Manhattan {MIN_SCHEDULES}, Queens {QUEENS_MIN_SCHEDULES})")
     f.add_argument("--force", action="store_true", help="accept a snapshot that shrank more than the allowed share")
     f.set_defaults(func=fetch)
 
@@ -962,7 +1104,9 @@ def main(argv=None):
             q.add_argument("--leave", default=None,
                            help="e.g. 9:00; kept exactly as given. Default: noon, or arrival + 3h after noon")
             q.add_argument("--limit", type=int, default=40)
-            q.add_argument("--near", help="a location (name/address/kind, e.g. 'hancock', '3920') or 'lat,lon'")
+            q.add_argument("--queens", nargs="?", choices=QUEENS_BANDS, const="all",
+                           help="Briarwood to 179th St, optionally limited to an avenue or uphill")
+            q.add_argument("--near", help="a location, Queens station (e.g. 'Briarwood', '179') or 'lat,lon'")
             q.add_argument("--radius", type=int, default=WALK_METERS, help=f"meters (default {WALK_METERS})")
 
     args = p.parse_args(argv)

@@ -1,6 +1,8 @@
-// Uptown Parking dashboard. Data: data.json (built by `python3 asp.py export`).
+// NYC Street Parking dashboard. Data: data.json (built by `python3 asp.py export`).
 // The street-cleaning logic lives in logic.js (pure, shared with the tests); this file is the UI.
-// Views: "uws" (West Side blocks by street range) and "places" (blocks within a walk of a location or of you).
+// "uws" uses street ranges, "queens" uses avenues and subway stops, "places" uses a walking radius.
+// A location can carry its own coverage radius (data/locations.csv `radius`, e.g. the Stuyvesant HS zone from
+// Pier 40 to the Battery); the radius picker then offers that whole zone as an extra option.
 const LG = ParkingLogic;
 const { DAY, fmtTime, addDays, weekday, isValidDate, parseTime, validateWindow, meters, walkMin, yearCovered } = LG;
 
@@ -22,8 +24,16 @@ const HINTS = {
 };
 const PAGE = 40;
 const ME = -1;            // state.place value for "near my current location"
-const RADII = [250, 400, 800];
+const RADII = [250, 400, 800];       // walk radii offered everywhere
+const DEFAULT_COVERAGE = 800;        // how far the data reaches around a location without its own radius
+const ME_COVERAGE = 2000;            // cap for "near me" (the data may not reach that far everywhere)
 const MAX_STREET = 185, MIN_MAX_STREET = 65;
+const BANDS = {
+  all: "Both avenues, the blocks between them and the hill north of Hillside.",
+  hillside: "Hillside Ave and nearby side streets toward Jamaica Ave.",
+  jamaica: "Jamaica Ave and nearby side streets, including about 150 m south.",
+  uphill: "Up to about 400 m north of Hillside, plus the approach to Briarwood station.",
+};
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -38,6 +48,8 @@ const state = {
   now: false,       // true while the times track the current clock
   max: 110,
   area: null,
+  band: "all",
+  station: "",
   place: 0,
   here: null,       // { lat, lon, accuracy } from geolocation
   geoError: null,
@@ -49,6 +61,7 @@ const state = {
 };
 let DATA, map, ring, accRing, meMarker, pins = [], rows = [];
 const markers = new Map(); // block index -> { marker, st }
+const stationPins = new Map();
 
 // ---------------------------------------------------------------- time helpers (New York clock)
 function todayNY() {
@@ -75,6 +88,18 @@ function daysSince(iso) {
 // ---------------------------------------------------------------- places and status
 const mePlace = () => state.here && { name: "You", kind: "Your current location", type: "me", ...state.here };
 const place = () => (state.place === ME ? mePlace() : DATA.places[state.place]);
+// How far the sign data reaches around p; the radius can never exceed it, or empty map edges would read as "no ASP".
+const coverage = (p) => (!p || p.type === "me" ? ME_COVERAGE : Number.isInteger(p.radius) && p.radius > 0 ? p.radius : DEFAULT_COVERAGE);
+// Radius buttons for p: the standard walks plus the whole zone when the place covers more than the longest walk.
+const radiiFor = (p) => (p && p.type !== "me" && coverage(p) > RADII[RADII.length - 1] ? [...RADII, coverage(p)] : RADII);
+const WALK_LABELS = { 250: "~4 min walk", 400: "~6 min", 800: "~12 min" };
+const isZone = (r, p) => !RADII.includes(r) && p && r === coverage(p);
+const radiusLabel = (r, p) => WALK_LABELS[r] || (isZone(r, p) ? `Whole zone · ~${walkMin(r)} min walk across` : `${r} m`);
+function clampRadius() {
+  if (state.view !== "places") return;
+  const cap = coverage(place());
+  if (state.radius > cap) state.radius = cap;
+}
 // A face with an ASP sign we couldn't read (b.u) is "unknown": never shown as no ASP.
 const statusOf = (b) => (b.u ? { kind: "unknown" } : LG.statusOf(b.s, state.date, state.arrive, state.leave, DATA.holidays, DATA.max_wait));
 const nextLabel = (b, after) => LG.nextCleaningLabel(LG.nextCleaningAt(b.s, state.date, after, DATA.holidays), state.date);
@@ -82,7 +107,7 @@ const schedText = (b) => b.s.map(([d, s, e]) => `${d.map((x) => DAY[x]).join("/"
 const sideText = (s) => ({ N: "north", S: "south", E: "east", W: "west" }[s] || s) + " side";
 const dirUrl = (b) => b.lat != null
   ? `https://www.google.com/maps/dir/?api=1&destination=${b.lat},${b.lon}`
-  : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${b.on} & ${b.from}, Manhattan, NY`)}`;
+  : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${b.on} & ${b.from}, ${b.queens ? "Queens" : "Manhattan"}, NY`)}`;
 
 // Blocks within `radius` of p, nearest first, with status for the chosen stay.
 function nearPlace(p, radius) {
@@ -97,12 +122,15 @@ function nearPlace(p, radius) {
 function compute() {
   state.problem = !isValidDate(state.date) ? "Pick a valid date." : validateWindow(state.arrive, state.leave);
   if (state.problem) { rows = []; return; }
-  if (state.view === "places") {
+  if (state.view === "queens") {
+    rows = LG.queensRows(DATA.blocks, DATA.queens.stops, state.band, state.station)
+      .map((x) => ({ ...x, st: statusOf(x.b) }));
+  } else if (state.view === "places") {
     const p = place();
     rows = p ? nearPlace(p, state.radius) : [];
   } else {
     rows = DATA.blocks
-      .filter((b) => !b.near && b.n && b.n <= state.max)
+      .filter((b) => !b.queens && !b.near && b.n && b.n <= state.max)
       .map((b) => ({ b, st: statusOf(b) }));
   }
 }
@@ -122,10 +150,18 @@ function renderStatus() {
   const el = $("#status"), iso = state.date, c = counts(rows);
   const win = `${state.now ? "now" : fmtTime(state.arrive)}–${fmtTime(state.leave)}`;
   const p = state.view === "places" && place();
-  const scope = p ? ` within ~${walkMin(state.radius)} min of <b>${p.type === "me" ? "you" : esc(p.name)}</b>` : ` from W 61st to ${ordinal(state.max)} St`;
+  const station = DATA.queens.stops.find((s) => s.id === state.station);
+  const scope = state.view === "queens" ? (station ? ` closest to <b>${esc(station.name)}</b>` : " in this part of Queens")
+    : !p ? ` from W 61st to ${ordinal(state.max)} St`
+    : isZone(state.radius, p) ? ` across the <b>${esc(p.name)}</b> zone (${(state.radius / 1000).toFixed(1)} km around it)`
+    : ` within ~${walkMin(state.radius)} min of <b>${p.type === "me" ? "you" : esc(p.name)}</b>`;
   const set = (cls, big, small) => { el.className = `status ${cls}`; el.innerHTML = `<div class="big">${big}</div><div class="small">${small}</div>`; };
 
   if (state.problem) return set("err", "Check your times", esc(state.problem));
+  if (state.view === "queens" && !rows.length) {
+    if (!DATA.queens.faces) return set("err", "Queens data unavailable", "No sign data is on file for this corridor.");
+    return set("err", "No blocks in this area", "Try All or choose a different station. Check the posted signs.");
+  }
   if (state.view === "places" && !p) return set("on", "Where are you?", "Tap “Park near me now” or pick a location below.");
   if (!rows.length) return set("err", "No blocks in range", `No block faces with map coordinates${scope}. Try a larger radius or another location.`);
   const hol = DATA.holidays[iso];
@@ -138,9 +174,14 @@ function renderStatus() {
     ${c.wait ? `<div class="prime">⭐ ${c.wait} wait-&amp;-take spot${c.wait > 1 ? "s" : ""} · suggested arrival ${fmtTime(best.st.at)}${best.st.wait ? ` (${best.st.wait} min)` : " (now)"} · ASP ends ${fmtTime(best.st.end)}</div>` : ""}`;
 }
 
+function signTimestamp() {
+  return state.view === "queens" || rows.some((r) => r.b.queens)
+    ? DATA.queens.source_fetched_at : DATA.source_fetched_at;
+}
+
 function renderNotices() {
   const notes = [];
-  const age = daysSince(DATA.source_fetched_at);
+  const age = daysSince(signTimestamp());
   if (age === null) notes.push(["bad", "Sign data age is unknown; treat results with care."]);
   else if (age > DATA.stale_days) notes.push(["bad", `Sign data is ${age} days old; the daily refresh may be failing. Posted signs win.`]);
   if (isValidDate(state.date) && !yearCovered(DATA.holiday_years, state.date)) {
@@ -164,7 +205,9 @@ function placeTile(p, i) {
     return `<button class="area place me ${state.place === ME ? "on" : ""}" data-place="${ME}">
       <div class="name"><i class="tag me"></i>Near me</div><div class="kind">Tap to use your location</div></button>`;
   }
-  const near = state.problem ? [] : nearPlace(p, state.radius), c = counts(near);
+  // A tile never looks past its own coverage: with the Stuyvesant whole zone (1.5 km) selected, an 800 m place stays at 800 m.
+  const r = Math.min(state.radius, coverage(p));
+  const near = state.problem ? [] : nearPlace(p, r), c = counts(near);
   const best = near.find((x) => x.st.kind === "clear");
   const acc = p.type === "me" && p.accuracy ? ` · GPS ±${Math.round(p.accuracy)} m` : "";
   return `<button class="area place ${p.type === "me" ? "me" : ""} ${state.place === i ? "on" : ""}" data-place="${i}">
@@ -177,6 +220,17 @@ function placeTile(p, i) {
 }
 
 function renderTiles() {
+  if (state.view === "queens") {
+    $("#areas").replaceChildren();
+    $("#station").value = state.station;
+    $("#band-note").textContent = BANDS[state.band] + " Walk times are estimates to the nearest stop.";
+    document.querySelectorAll("#bands button").forEach((button) => {
+      const on = button.dataset.band === state.band;
+      button.classList.toggle("on", on);
+      button.setAttribute("aria-pressed", String(on));
+    });
+    return;
+  }
   if (state.view === "places") {
     $("#areas").innerHTML = placeTile(mePlace(), ME) + DATA.places.map((p, i) => placeTile(p, i)).join("");
     return;
@@ -198,7 +252,7 @@ function visibleRows() {
     const [lo, hi] = AREAS[state.area];
     r = r.filter((x) => x.b.n >= lo && x.b.n <= hi);
   }
-  const near = state.view === "places";
+  const near = state.view !== "uws";
   const cost = (x) => x.st.wait + (near ? walkMin(x.d) : 0);
   if (state.tab === "wait") r.sort((a, b) => cost(a) - cost(b) || (a.b.n || 0) - (b.b.n || 0));
   else if (!near && state.tab === "opens") r.sort((a, b) => a.b.n - b.b.n || a.st.free - b.st.free);
@@ -224,11 +278,12 @@ function renderList() {
       : "Nothing here for this stay."}</li>`;
     return;
   }
-  list.innerHTML = r.slice(0, state.shown).map(({ b, st, d }) => `
+  list.innerHTML = r.slice(0, state.shown).map(({ b, st, d, stop }) => `
     <li class="item" data-i="${b.i}">
       <div class="st">${d != null ? `${walkMin(d)}<div class="meta">min</div>` : b.n}</div>
       <div class="body">
         <div class="blk">${esc(b.on)}</div>
+        ${stop ? `<div class="walk-to">Walk to ${esc(stop.name)} station</div>` : ""}
         <div class="meta">${esc(b.from)} → ${esc(b.to)} · ${sideText(b.side)}${st.kind === "unknown" ? "" : ` · next ASP ${nextLabel(b, st.kind === "wait" ? st.end : state.leave)}`}${b.lat == null ? " · no map pin" : ""}</div>
         <div class="tags">${badge(st)}</div>
       </div>
@@ -237,7 +292,7 @@ function renderList() {
     (r.length > state.shown ? `<li><button class="more" id="more">Show ${Math.min(PAGE, r.length - state.shown)} more of ${r.length - state.shown}</button></li>` : "");
 }
 
-function popupHtml(b, st) {
+function popupHtml(b, st, stop, d) {
   const label = {
     wait: `⭐ Suggested arrival ${fmtTime(st.at)}${st.wait ? ` (${st.wait} min)` : " (now)"}: halfway through the ${fmtTime(st.start)}–${fmtTime(st.end)} cleaning. ASP ends ${fmtTime(st.end)}.`,
     clear: "No ASP during your stay",
@@ -246,6 +301,7 @@ function popupHtml(b, st) {
     unknown: "⚠ An ASP sign on this block couldn't be read: check the posted signs",
   }[st.kind];
   return `<b>${esc(b.on)}</b><br>${esc(b.from)} → ${esc(b.to)} · ${sideText(b.side)}<br>
+    ${stop ? `~${walkMin(d)} min to ${esc(stop.name)} station<br>` : ""}
     <span style="color:${COLORS[st.kind]};font-weight:600">${label}</span><br>
     <span style="color:#64748b">${schedText(b) || "schedule unreadable"}</span><br>
     ${st.kind === "unknown" ? "" : `Next ASP: ${nextLabel(b, st.kind === "wait" ? st.end : state.leave)}<br>`}
@@ -253,24 +309,33 @@ function popupHtml(b, st) {
 }
 
 const markerStyle = (st) => ({
-  radius: st.kind === "wait" ? 8 : st.kind === "clear" ? 6 : 5,
+  radius: state.view === "queens" && map.getZoom() < 15 ? (st.kind === "wait" ? 5 : 3.5)
+    : st.kind === "wait" ? 8 : st.kind === "clear" ? 6 : 5,
   weight: st.kind === "wait" ? 2 : 1, color: "#fff",
   fillColor: COLORS[st.kind], fillOpacity: st.kind === "blocked" ? 0.55 : 0.9,
 });
 
+function sizeQueensMap() {
+  if (state.view !== "queens") return;
+  $("#map").classList.toggle("overview", map.getZoom() < 14.75);
+  for (const { marker, st } of markers.values()) marker.setRadius(markerStyle(st).radius);
+}
+
 // Markers are updated in place so an open popup survives the once-a-minute "Now" refresh.
 function renderMap() {
   const wanted = new Map();
-  rows.forEach(({ b, st }) => { if (b.lat != null) wanted.set(b.i, { b, st }); });
+  rows.forEach((row) => { if (row.b.lat != null) wanted.set(row.b.i, row); });
   for (const [i, m] of markers) if (!wanted.has(i)) { m.marker.remove(); markers.delete(i); }
-  for (const [i, { b, st }] of wanted) {
+  for (const [i, { b, st, stop, d }] of wanted) {
     let m = markers.get(i);
     if (!m) {
-      m = { marker: L.circleMarker([b.lat, b.lon], markerStyle(st)), st };
-      m.marker.bindPopup(() => popupHtml(b, markers.get(i).st)).addTo(map);
+      m = { marker: L.circleMarker([b.lat, b.lon], markerStyle(st)), st, stop, d };
+      m.marker.bindPopup(() => popupHtml(b, m.st, m.stop, m.d), {
+        maxWidth: Math.min(300, map.getSize().x - 60), maxHeight: Math.max(110, map.getSize().y - 80),
+      }).addTo(map);
       markers.set(i, m);
     } else {
-      m.st = st;
+      Object.assign(m, { st, stop, d });
       m.marker.setStyle(markerStyle(st));
       if (m.marker.isPopupOpen()) m.marker.getPopup().update(); // re-runs the content callback; keeps it dynamic
     }
@@ -282,6 +347,12 @@ function renderMap() {
   if (p) ring = L.circle([p.lat, p.lon], { radius: state.radius, color: "#7c3aed", weight: 2, dashArray: "6 6", fill: false }).addTo(map);
   pins.forEach((pin, i) => pin.setIcon(pinIcon(DATA.places[i], i)));
   if (meMarker) meMarker.setIcon(pinIcon(mePlace(), ME));
+  for (const [id, pin] of stationPins) {
+    if (state.view !== "queens" || (state.station && state.station !== id)) { pin.remove(); continue; }
+    pin.addTo(map);
+    pin.getElement().classList.toggle("selected", state.station === id);
+  }
+  sizeQueensMap();
 }
 
 function pinIcon(p, i) {
@@ -299,11 +370,20 @@ function renderFooter() {
       ` · <b>Next holiday:</b> ${next ? `${fmtDate(next, { weekday: "short", month: "short", day: "numeric" })} (${esc(DATA.holidays[next])})` : "none on file"}`
     : "";
   const nc = DATA.stats && DATA.stats.faces_without_coords;
-  $("#generated").textContent = `Sign data as of ${fmtStamp(DATA.source_fetched_at)} · site built ${fmtStamp(DATA.built_at)} · ${DATA.stats.faces} block faces` +
-    (nc ? ` (${nc} without map coordinates appear in lists only)` : "");
+  const queens = state.view === "queens" || rows.some((r) => r.b.queens);
+  const total = queens ? DATA.queens.faces : DATA.stats.faces - DATA.queens.faces;
+  $("#generated").textContent = `${queens ? "Queens" : "Manhattan"} sign data as of ${fmtStamp(signTimestamp())} · site built ${fmtStamp(DATA.built_at)} · ${total} block faces` +
+    (nc && !queens ? ` (${nc} without map coordinates appear in lists only)` : "");
+}
+
+function renderRadius() {
+  const p = state.view === "places" ? place() : null;
+  $("#radius-seg").innerHTML = radiiFor(p).map((r) =>
+    `<button data-r="${r}" class="${isZone(r, p) ? "zone" : ""} ${r === state.radius ? "on" : ""}">${radiusLabel(r, p)}</button>`).join("");
 }
 
 function render({ fit = false } = {}) {
+  clampRadius();
   compute();
   document.body.className = `v-${state.view}`;
   renderStatus();
@@ -311,11 +391,11 @@ function render({ fit = false } = {}) {
   renderTiles();
   renderList();
   renderMap();
+  renderRadius();
   renderFooter();
   const sel = (q, attr, val) => document.querySelectorAll(q).forEach((b) => b.classList.toggle("on", b.dataset[attr] === val));
   sel("#tabs button", "tab", state.tab);
   sel("#view-seg button", "view", state.view);
-  sel("#radius-seg button", "r", String(state.radius));
   const dayIdx = state.now ? "now" : state.date === todayNY() ? "0" : state.date === addDays(todayNY(), 1) ? "1" : null;
   sel("#day-seg button", "day", dayIdx);
   $("#date").value = isValidDate(state.date) ? state.date : "";
@@ -325,6 +405,16 @@ function render({ fit = false } = {}) {
 }
 
 function fitView() {
+  if (state.view === "queens") {
+    const pts = rows.map(({ b }) => [b.lat, b.lon]);
+    for (const stop of DATA.queens.stops) {
+      if (!state.station || state.station === stop.id) pts.push([stop.lat, stop.lon]);
+    }
+    if (pts.length) map.fitBounds(pts, { paddingTopLeft: [36, 48], paddingBottomRight: [70, 82],
+      maxZoom: 16, animate: false });
+    else map.setView([40.7076, -73.8033], 14);
+    return;
+  }
   if (ring) { map.fitBounds(ring.getBounds(), { padding: [20, 20] }); return; }
   if (state.view === "places") return;
   const pts = rows.filter(({ b }) => b.lat != null && (state.area === null
@@ -396,7 +486,8 @@ function save() {
   const { arrive, leave, max, view, radius } = state;
   const p = state.place === ME ? 0 : state.place; // don't persist "me": location goes stale
   try {
-    localStorage.setItem("uws-parking", JSON.stringify({ arrive, leave, max, view, place: p, radius }));
+    localStorage.setItem("uws-parking", JSON.stringify({ arrive, leave, max, view, place: p, radius,
+      band: state.band, station: state.station }));
   } catch (e) { /* private mode or full storage: the UI must still update */ }
 }
 
@@ -408,18 +499,34 @@ function restore() {
   if (inRange(saved.arrive, 0, 1439)) state.arrive = saved.arrive;
   if (inRange(saved.leave, 0, 1439)) state.leave = saved.leave;
   if (inRange(saved.max, MIN_MAX_STREET, MAX_STREET)) state.max = saved.max;
-  if (RADII.includes(saved.radius)) state.radius = saved.radius;
-  if (saved.view === "places" || saved.view === "uws") state.view = saved.view;
+  if (inRange(saved.radius, 100, ME_COVERAGE)) state.radius = saved.radius;
+  if (["places", "uws", "queens"].includes(saved.view)) state.view = saved.view;
+  if (Object.hasOwn(BANDS, saved.band)) state.band = saved.band;
+  if (DATA.queens.stops.some((s) => s.id === saved.station)) state.station = saved.station;
   if (inRange(saved.place, 0, DATA.places.length - 1)) state.place = saved.place;
   if (validateWindow(state.arrive, state.leave)) { state.arrive = 450; state.leave = 720; }
 }
 
-// ?place=4 (1-based) or ?place=me · ?now=1 · ?view=uws|places · ?radius=250|400|800 · ?date=YYYY-MM-DD · ?arrive=9:00 · ?leave=12:00
+// ?view=queens&band=uphill&station=179 · ?place=4 (1-based) or ?place=me · ?now=1
+// ?view=uws|places · ?radius=250|400|800 (or a zone's own radius, e.g. 1500;
+// anything past the place's coverage is clamped) · ?date=YYYY-MM-DD · ?arrive=9:00 · ?leave=12:00
 function applyQuery(q) {
   const ignored = [];
-  if (q.has("view")) state.view = q.get("view") === "places" ? "places" : "uws";
+  if (q.has("view")) {
+    if (["places", "uws", "queens"].includes(q.get("view"))) state.view = q.get("view");
+    else ignored.push("view");
+    if (state.view === "queens") Object.assign(state, { band: "all", station: "" });
+  }
+  if (q.has("band")) {
+    if (Object.hasOwn(BANDS, q.get("band"))) state.band = q.get("band");
+    else ignored.push("band");
+  }
+  if (q.has("station")) {
+    if (DATA.queens.stops.some((s) => s.id === q.get("station"))) state.station = q.get("station");
+    else ignored.push("station");
+  }
   const r = Number(q.get("radius"));
-  if (q.has("radius")) { if (inRange(r, 100, 2000)) state.radius = r; else ignored.push("radius"); }
+  if (q.has("radius")) { if (inRange(r, 100, ME_COVERAGE)) state.radius = r; else ignored.push("radius"); }
   const wantMe = q.get("place") === "me";
   const pi = Number(q.get("place")) - 1;
   if (q.has("place") && !wantMe) { if (inRange(pi, 0, DATA.places.length - 1)) Object.assign(state, { view: "places", place: pi }); else ignored.push("place"); }
@@ -442,7 +549,10 @@ function showDataProblem(msg) {
 }
 
 async function init() {
-  map = L.map("map", { zoomControl: false }).setView([40.785, -73.975], 14);
+  map = L.map("map", { zoomControl: false, zoomSnap: 0.25 }).setView([40.785, -73.975], 14);
+  map.on("popupopen popupclose", (e) => $(".mapwrap").classList.toggle("has-popup", e.type === "popupopen"));
+  map.on("zoomend", sizeQueensMap);
+  map.on("resize", () => { if (state.view === "queens" && DATA?.queens) fitView(); });
   L.control.zoom({ position: "topright" }).addTo(map);
   L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
@@ -465,15 +575,18 @@ async function init() {
   DATA.stats = DATA.stats || { faces: DATA.blocks.length, faces_without_coords: DATA.blocks.filter((b) => b.lat == null).length };
   DATA.max_wait = Number.isInteger(DATA.max_wait) ? DATA.max_wait : LG.MAX_WAIT;
   DATA.stale_days = Number.isInteger(DATA.stale_days) ? DATA.stale_days : 7;
-  // Trust nothing in a block: drop malformed segments; a face left without any usable segment is "unknown".
+  // Any unreadable segment makes the face unknown, even alongside a valid schedule.
   const validSeg = (seg) => Array.isArray(seg) && Array.isArray(seg[0]) && seg[0].length > 0
     && seg[0].every((d) => Number.isInteger(d) && d >= 0 && d <= 6)
     && Number.isInteger(seg[1]) && Number.isInteger(seg[2]) && seg[1] >= 0 && seg[2] < 1440 && seg[2] > seg[1];
   const finite = (v) => typeof v === "number" && Number.isFinite(v);
+  DATA.queens = DATA.queens || { stops: [], faces: 0 };
+  DATA.places = DATA.places.filter((p) => p && finite(p.lat) && finite(p.lon));
   DATA.blocks.forEach((b, i) => {
     b.i = i;
-    b.s = Array.isArray(b.s) ? b.s.filter(validSeg) : [];
-    if (!b.s.length) b.u = 1;
+    const segments = Array.isArray(b.s) ? b.s : [];
+    b.s = segments.filter(validSeg);
+    if (!b.s.length || b.s.length !== segments.length) b.u = 1;
     if (!(finite(b.lat) && finite(b.lon))) { b.lat = null; b.lon = null; }
   });
 
@@ -481,6 +594,28 @@ async function init() {
   const wantMe = applyQuery(new URLSearchParams(location.search));
   $("#max").value = state.max;
   $("#max-label").textContent = ordinal(state.max);
+
+  function selectStation(id) {
+    Object.assign(state, { station: id, shown: PAGE });
+    save(); render({ fit: true });
+  }
+  for (const stop of DATA.queens.stops) {
+    $("#station").add(new Option(stop.name, stop.id));
+    const label = stop.name.replace(/ (Blvd|St)$/, "");
+    const below = stop.id === "sutphin" || stop.id === "169";
+    const icon = L.divIcon({ className: "station-pin" + (below ? " below" : ""),
+      html: `<span>${esc(label)}</span>`, iconSize: [14, 14], iconAnchor: [7, 7] });
+    const pin = L.marker([stop.lat, stop.lon], { icon, title: stop.name + " station", zIndexOffset: 1000 })
+      .on("click", () => selectStation(state.station === stop.id ? "" : stop.id));
+    stationPins.set(stop.id, pin);
+  }
+  $("#station").addEventListener("change", (e) => selectStation(e.target.value));
+  $("#bands").addEventListener("click", (e) => {
+    const band = e.target.dataset.band;
+    if (!Object.hasOwn(BANDS, band)) return;
+    Object.assign(state, { band, shown: PAGE });
+    save(); render({ fit: true });
+  });
 
   pins = DATA.places.map((p, i) => L.marker([p.lat, p.lon], { icon: pinIcon(p, i), zIndexOffset: 1000 })
     .bindTooltip(`<b>${esc(p.name)}</b><br>${esc(p.kind)}`, { direction: "top", offset: [0, -28] })
@@ -498,7 +633,7 @@ async function init() {
   });
   $("#radius-seg").addEventListener("click", (e) => {
     const r = Number(e.target.dataset.r);
-    if (!RADII.includes(r)) return;
+    if (!radiiFor(state.view === "places" ? place() : null).includes(r)) return;
     Object.assign(state, { radius: r, shown: PAGE });
     save(); render({ fit: true });
   });
@@ -550,7 +685,8 @@ async function init() {
     const li = e.target.closest(".item");
     const m = li && markers.get(Number(li.dataset.i));
     if (!m) return;
-    map.flyTo(m.marker.getLatLng(), 17, { duration: 0.6 });
+    // Settle the camera first so a later fly-to frame cannot undo the popup's auto-pan.
+    map.setView(m.marker.getLatLng(), 17, { animate: false });
     m.marker.openPopup();
     if (innerWidth <= 820) window.scrollTo({ top: 0, behavior: "smooth" });
   });
