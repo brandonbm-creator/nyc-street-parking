@@ -75,3 +75,23 @@ test("yearCovered", () => {
   assert.equal(L.yearCovered([2026], "bad"), false);
   assert.equal(L.yearCovered(null, "2026-01-01"), false);
 });
+
+test("Queens filters by the nearest stop and avenue without leaking Manhattan or double counting", () => {
+  const stops = [
+    { id: "briarwood", lat: 40.709179, lon: -73.820574 },
+    { id: "179", lat: 40.712646, lon: -73.783817 },
+  ];
+  const blocks = [
+    { queens: "jamaica", lat: 40.708, lon: -73.783 },
+    { queens: "uphill", lat: 40.7092, lon: -73.82 },
+    { queens: "hillside", lat: 40.7126, lon: -73.7838 },
+    { n: 179, lat: 40.85, lon: -73.935 },
+    { queens: "uphill", lat: null, lon: null },
+  ];
+  const all = L.queensRows(blocks, stops);
+  assert.deepEqual(all.map(r => r.b), [blocks[2], blocks[1], blocks[0]]);
+  assert.deepEqual(L.queensRows(blocks, stops, "all", "179").map(r => r.b), [blocks[2], blocks[0]]);
+  assert.equal(L.queensRows(blocks, stops, "uphill")[0].stop.id, "briarwood");
+  assert.deepEqual(L.queensRows(blocks, stops, "uphill", "179"), []);
+  assert.deepEqual(L.queensRows(blocks, []), []);
+});

@@ -1,7 +1,7 @@
 {
-  "name": "Manhattan Parking",
+  "name": "NYC Street Parking",
   "short_name": "Parking",
-  "description": "Street-cleaning (ASP) parking finder for the Upper West Side, our uptown locations and the Stuyvesant HS zone.",
+  "description": "Street cleaning in Manhattan and along Hillside and Jamaica avenues in Queens.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

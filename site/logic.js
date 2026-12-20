@@ -1,4 +1,4 @@
-/* Uptown Parking - pure street-cleaning logic shared by the dashboard (app.js) and the tests.
+/* NYC Street Parking - pure street-cleaning logic shared by the dashboard (app.js) and the tests.
  *
  * It mirrors asp.py; both implementations are checked against tests/fixtures/cases.json.
  * No DOM, no globals: every function takes what it needs as arguments.
@@ -142,6 +142,23 @@
   // Straight-line distance inflated for the street grid, at ~80 m/min. Matches asp.py walk_min().
   const walkMin = (m) => Math.max(1, Math.round((m * 1.25) / 80));
 
+  // Assign each side of a block to one stop, even between stations or down on Jamaica Ave.
+  // The distance is an estimate to the station center, not a routed walk to an entrance.
+  function queensRows(blocks, stops, band = "all", station = "") {
+    const rows = [];
+    for (const b of blocks) {
+      if (!b.queens || (band !== "all" && b.queens !== band)
+          || !Number.isFinite(b.lat) || !Number.isFinite(b.lon)) continue;
+      let nearest, d = Infinity;
+      for (const stop of stops) {
+        const distance = meters(b.lat, b.lon, stop.lat, stop.lon);
+        if (distance < d) { d = distance; nearest = stop; }
+      }
+      if (nearest && (!station || nearest.id === station)) rows.push({ b, d, stop: nearest });
+    }
+    return rows.sort((a, b) => a.d - b.d);
+  }
+
   // Is the holiday-suspension calendar for this date's year on file?
   function yearCovered(holidayYears, iso) {
     return Array.isArray(holidayYears) && isValidDate(iso) && holidayYears.includes(Number(iso.slice(0, 4)));
@@ -149,6 +166,6 @@
 
   return {
     MAX_WAIT, DAY, isValidDate, weekday, addDays, parseTime, fmtTime, validateWindow,
-    statusOf, nextCleaningAt, nextCleaningLabel, meters, walkMin, yearCovered,
+    statusOf, nextCleaningAt, nextCleaningLabel, meters, walkMin, yearCovered, queensRows,
   };
 });

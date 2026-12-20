@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#0f172a">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Parking">
-  <meta name="description" content="Manhattan street-cleaning (ASP) parking finder: Upper West Side from 61st St, our Harlem and Washington Heights locations, and the Stuyvesant HS zone from Pier 40 to the Battery.">
-  <title>Manhattan Parking</title>
+  <meta name="description" content="Street cleaning in Manhattan and Queens, including Hillside Avenue, Jamaica Avenue and the uphill blocks from Briarwood to 179th Street.">
+  <title>NYC Street Parking</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="style.css">
@@ -17,8 +17,8 @@
     <section class="panel">
       <header class="top">
         <div>
-          <h1>Manhattan Parking</h1>
-          <p class="sub">Street cleaning (ASP) · W 61st St and up · Subway stores, NAN, ALIA, 145 · Stuyvesant HS zone</p>
+          <h1>NYC Street Parking</h1>
+          <p class="sub">Alternate side parking · Manhattan &amp; Queens</p>
         </div>
       </header>
 
@@ -26,8 +26,23 @@
 
       <div class="seg view" id="view-seg">
         <button data-view="uws" class="on">Upper West Side</button>
+        <button data-view="queens">Queens</button>
         <button data-view="places">Our locations</button>
       </div>
+
+      <section class="queens-only corridor" aria-label="Queens parking area">
+        <h2>Briarwood to 179th St</h2>
+        <div id="bands" class="seg" aria-label="Street area">
+          <button data-band="all" class="on">All</button>
+          <button data-band="hillside">Hillside Ave</button>
+          <button data-band="jamaica">Jamaica Ave</button>
+          <button data-band="uphill">Uphill</button>
+        </div>
+        <label for="station">Nearest station
+          <select id="station"><option value="">All five stops</option></select>
+        </label>
+        <p id="band-note" class="hint"></p>
+      </section>
 
       <div class="controls">
         <div class="seg" id="day-seg">
@@ -72,7 +87,7 @@
           time even after the sweeper passes (<a href="https://portal.311.nyc.gov/article/?kanumber=KA-01011" target="_blank" rel="noopener">NYC311</a>).
           Snow/emergency suspensions: <a href="https://www.nyc.gov/html/dot/html/motorist/alternate-side-parking.shtml" target="_blank" rel="noopener">NYC DOT</a> · 311.</p>
         <p id="generated" class="muted"></p>
-        <p class="muted">v1.1 · <a href="https://github.com/brandonbm-creator/nyc-street-parking" target="_blank" rel="noopener">source</a></p>
+        <p class="muted">v1.2 · <a href="https://github.com/brandonbm-creator/nyc-street-parking" target="_blank" rel="noopener">source</a></p>
       </footer>
     </section>
 
